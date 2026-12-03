@@ -22,6 +22,9 @@ MIN_VIDEO_BITRATE_KBPS = 50
 DEFAULT_THREADS = 4
 DEFAULT_QUALITY = "best"
 
+ASS_TIME_RE = re.compile(r"^(\d+):(\d{2}):(\d{2})\.(\d{2})$")
+FONT_EXTENSIONS = (".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2")
+
 
 class ScriptError(Exception):
     """Custom exception for script errors."""
@@ -71,10 +74,11 @@ def parse_srt_time(time_str):
 
 def format_srt_time(seconds):
     """Converts float seconds back to SRT time format HH:MM:SS,mmm."""
-    h = int(seconds // 3600)
-    m = int((seconds % 3600) // 60)
-    s = int(seconds % 60)
-    ms = int(round((seconds - int(seconds)) * 1000))
+    clamped = max(0.0, seconds)
+    h = int(clamped // 3600)
+    m = int((clamped % 3600) // 60)
+    s = int(clamped % 60)
+    ms = int(round((clamped - int(clamped)) * 1000))
 
     # Handle overflow cascades securely
     if ms >= 1000:
@@ -90,13 +94,65 @@ def format_srt_time(seconds):
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
-def slice_and_shift_srt(input_srt, output_srt, segments):
-    """Reads an SRT, slices it according to multiple segments, and recalculates timestamps."""
-    with open(input_srt, "r", encoding="utf-8") as f:
-        # Standardize newlines before splitting
+def parse_ass_time(time_str):
+    """Converts ASS/SSA time format H:MM:SS.cc (centiseconds) to float seconds."""
+    match = ASS_TIME_RE.match(time_str.strip())
+    if not match:
+        raise ValueError(f"Invalid ASS/SSA timestamp: {time_str!r}")
+    h, m, s, cs = map(int, match.groups())
+    return h * 3600 + m * 60 + s + cs / 100.0
+
+
+def format_ass_time(seconds):
+    """Converts float seconds to ASS/SSA time format H:MM:SS.cc with carry handling."""
+    clamped = max(0.0, seconds)
+    total_cs = int(round(clamped * 100.0))
+
+    cs = total_cs % 100
+    total_sec = total_cs // 100
+    s = total_sec % 60
+    total_min = total_sec // 60
+    m = total_min % 60
+    h = total_min // 60
+
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def compute_shifted_intervals(start_sec, end_sec, segments, speed=1.0):
+    """
+    Computes clipped and concatenated output intervals (new_start, new_end)
+    for a single subtitle event across one or more (start, end) segments.
+    """
+    if speed <= 0:
+        raise ValueError("Playback speed must be positive.")
+
+    shifted = []
+    current_offset = 0.0
+
+    for st, en in segments:
+        seg_start = float(st)
+        seg_end = float(en)
+        if seg_end <= seg_start:
+            continue
+
+        overlap_start = max(start_sec, seg_start)
+        overlap_end = min(end_sec, seg_end)
+
+        if overlap_start < overlap_end:
+            new_start = (overlap_start - seg_start + current_offset) / speed
+            new_end = (overlap_end - seg_start + current_offset) / speed
+            shifted.append((new_start, new_end))
+
+        current_offset += seg_end - seg_start
+
+    return shifted
+
+
+def slice_and_shift_srt(input_srt, output_srt, segments, speed=1.0):
+    """Reads an SRT, slices it according to single/multiple segments, and recalculates timestamps."""
+    with open(input_srt, "r", encoding="utf-8-sig", errors="replace") as f:
         content = f.read().replace("\r\n", "\n")
 
-    # Split by double newlines to isolate subtitle blocks
     blocks = re.split(r"\n\s*\n", content.strip())
     new_blocks = []
     sub_index = 1
@@ -106,8 +162,11 @@ def slice_and_shift_srt(input_srt, output_srt, segments):
         if len(lines) < 3:
             continue
 
-        time_line = lines[1]
-        match = re.match(r"(\d{2}:\d{2}:\d{2},\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2},\d{3})", time_line)
+        time_line = lines[1].strip()
+        match = re.match(
+            r"(\d{2}:\d{2}:\d{2},\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2},\d{3})",
+            time_line,
+        )
         if not match:
             continue
 
@@ -115,25 +174,156 @@ def slice_and_shift_srt(input_srt, output_srt, segments):
         end_sec = parse_srt_time(match.group(2))
         text = "\n".join(lines[2:])
 
-        current_offset = 0.0
-        for st, en in segments:
-            # Find how much this subtitle overlaps with the current segment
-            overlap_start = max(start_sec, st)
-            overlap_end = min(end_sec, en)
-
-            # If valid overlap exists, keep and shift the timestamp relative to the concatenated file
-            if overlap_start < overlap_end:
-                new_start = overlap_start - st + current_offset
-                new_end = overlap_end - st + current_offset
-
-                new_time_line = f"{format_srt_time(new_start)} --> {format_srt_time(new_end)}"
-                new_blocks.append(f"{sub_index}\n{new_time_line}\n{text}")
-                sub_index += 1
-
-            current_offset += (en - st)
+        for new_start, new_end in compute_shifted_intervals(
+            start_sec, end_sec, segments, speed=speed
+        ):
+            new_time_line = f"{format_srt_time(new_start)} --> {format_srt_time(new_end)}"
+            new_blocks.append(f"{sub_index}\n{new_time_line}\n{text}")
+            sub_index += 1
 
     with open(output_srt, "w", encoding="utf-8") as f:
-        f.write("\n\n".join(new_blocks) + "\n")
+        f.write("\n\n".join(new_blocks) + ("\n" if new_blocks else ""))
+
+
+def slice_and_shift_ass(input_ass, output_ass, segments, speed=1.0):
+    """
+    Slices and shifts ASS/SSA Dialogue events across single or multiple segments
+    while preserving [Script Info], [V4+ Styles], override tags, and formatting.
+    """
+    with open(input_ass, "r", encoding="utf-8-sig", errors="replace") as f:
+        lines = f.read().replace("\r\n", "\n").split("\n")
+
+    output_lines = []
+    current_section = None
+    dialogue_fields_count = None
+
+    for line in lines:
+        stripped = line.strip()
+        upper_stripped = stripped.upper()
+
+        if stripped.startswith("[") and stripped.endswith("]"):
+            current_section = upper_stripped
+            output_lines.append(line)
+            continue
+
+        if current_section == "[EVENTS]" and upper_stripped.startswith("FORMAT:"):
+            fields = [col.strip() for col in stripped.split(":", 1)[1].split(",")]
+            dialogue_fields_count = len(fields)
+            output_lines.append(line)
+            continue
+
+        if upper_stripped.startswith("DIALOGUE:"):
+            prefix, payload = line.split(":", 1)
+            expected_cols = dialogue_fields_count or 10
+            parts = payload.split(",", expected_cols - 1)
+            if len(parts) < 3:
+                output_lines.append(line)
+                continue
+
+            start_raw = parts[1].strip()
+            end_raw = parts[2].strip()
+            try:
+                start_sec = parse_ass_time(start_raw)
+                end_sec = parse_ass_time(end_raw)
+            except ValueError:
+                output_lines.append(line)
+                continue
+
+            for new_start, new_end in compute_shifted_intervals(
+                start_sec, end_sec, segments, speed=speed
+            ):
+                updated_parts = list(parts)
+                updated_parts[1] = format_ass_time(new_start)
+                updated_parts[2] = format_ass_time(new_end)
+                output_lines.append(f"{prefix}:{','.join(updated_parts)}")
+            continue
+
+        output_lines.append(line)
+
+    with open(output_ass, "w", encoding="utf-8") as f:
+        f.write("\n".join(output_lines).rstrip("\n") + "\n")
+
+
+def inspect_subtitle_and_fonts(input_file):
+    """
+    Probes the input container for the primary subtitle codec and any attached fonts.
+    Returns (sub_codec_name, font_attachments) where font_attachments is [(stream_index, safe_filename), ...].
+    """
+    cmd = [
+        "ffprobe",
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_streams",
+        input_file,
+    ]
+    result = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    probe = json.loads(result.stdout)
+    streams = probe.get("streams", [])
+
+    sub_streams = [s for s in streams if s.get("codec_type") == "subtitle"]
+    sub_codec = sub_streams[0].get("codec_name", "").lower() if sub_streams else None
+
+    fonts = []
+    for s in streams:
+        if s.get("codec_type") == "attachment":
+            idx = s.get("index")
+            tags = s.get("tags") or {}
+            fname = tags.get("filename") or tags.get("FILENAME") or ""
+            if idx is not None and fname.lower().endswith(FONT_EXTENSIONS):
+                safe_fname = os.path.basename(fname)
+                fonts.append((int(idx), safe_fname))
+
+    return sub_codec, fonts
+
+
+def extract_mkv_fonts(input_file, fonts_dir, fonts):
+    """
+    Extracts MKV font attachments into fonts_dir so libass can load them via fontsdir.
+    Returns fonts_dir if at least one font was extracted, otherwise None.
+    """
+    if not fonts:
+        return None
+
+    os.makedirs(fonts_dir, exist_ok=True)
+    extracted_any = False
+
+    for idx, safe_fname in fonts:
+        dest_path = os.path.join(fonts_dir, f"{idx}_{safe_fname}")
+        cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-y",
+            f"-dump_attachment:{idx}",
+            dest_path,
+            "-i",
+            input_file,
+            "-loglevel",
+            "error",
+        ]
+        # FFmpeg exits non-zero when -dump_attachment is used without an output file; verify file on disk.
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if os.path.exists(dest_path) and os.path.getsize(dest_path) > 0:
+            extracted_any = True
+        elif os.path.exists(dest_path):
+            try:
+                os.remove(dest_path)
+            except OSError:
+                pass
+
+    if not extracted_any:
+        shutil.rmtree(fonts_dir, ignore_errors=True)
+        return None
+
+    return fonts_dir
 
 
 def set_process_priority(priority):
@@ -241,19 +431,22 @@ def run_ffmpeg_pass(pass_number, args_obj, cfg):
     if args_obj.prepend_filters:
         v_filters.append(args_obj.prepend_filters)
 
-    # Burn-in Subtitles using sliced SRT
-    if args_obj.hard_sub and cfg.get("adjusted_srt"):
-        # FFmpeg on Windows requires the colon in the drive letter to be escaped
-        safe_sub_path = os.path.abspath(cfg["adjusted_srt"]).replace("\\", "/").replace(":", "\\:")
-        v_filters.append(f"subtitles='{safe_sub_path}'")
-        cmd.append("-sn")
-
     if args_obj.rotate:
         rad = math.radians(args_obj.rotate)
         v_filters.append(f"rotate={rad}:ow=rotw({rad}):oh=roth({rad})")
 
     if args_obj.speed != 1.0:
         v_filters.append(f"setpts={1 / args_obj.speed}*PTS")
+
+    # Burn-in Subtitles (ASS/SSA with preserved styling + extracted fonts, or SRT)
+    if args_obj.hard_sub and cfg.get("adjusted_sub"):
+        safe_sub_path = escape_ffmpeg_path(os.path.abspath(cfg["adjusted_sub"]))
+        if cfg.get("fonts_dir"):
+            safe_fonts_dir = escape_ffmpeg_path(os.path.abspath(cfg["fonts_dir"]))
+            v_filters.append(f"subtitles='{safe_sub_path}':fontsdir='{safe_fonts_dir}'")
+        else:
+            v_filters.append(f"subtitles='{safe_sub_path}'")
+        cmd.append("-sn")
 
     if args_obj.scale:
         has_manual_scale = args_obj.prepend_filters and "scale" in args_obj.prepend_filters.lower()
@@ -273,8 +466,6 @@ def run_ffmpeg_pass(pass_number, args_obj, cfg):
         v_filters.append(f"scale={dim}:flags={f}")
 
     if args_obj.fps:
-        # Check if the requested FPS is significantly different from source
-        # Using a small epsilon (0.01) to account for float precision
         if abs(args_obj.fps - cfg["src_fps"]) > 0.01:
             v_filters.append(f"fps={args_obj.fps}")
         else:
@@ -301,14 +492,12 @@ def run_ffmpeg_pass(pass_number, args_obj, cfg):
 
     # Codec Settings - VP9 vs H.264
     if cfg["format"] == "webm":
-        # VP9-specific threading and tile columns calculation for server scaling
-        # FFmpeg's -tile-columns uses log2 values (0=1, 1=2, 2=4)
         if cfg["src_w"] >= 3840:
-            tile_cols = "2"  # 4 columns for 4K
+            tile_cols = "2"
         elif cfg["src_w"] >= 1920:
-            tile_cols = "1"  # 2 columns for 1080p
+            tile_cols = "1"
         else:
-            tile_cols = "0"  # 1 column for 720p and below
+            tile_cols = "0"
 
         cmd.extend(["-threads", str(args_obj.threads), "-tile-columns", tile_cols])
         cmd.extend(["-c:v", "libvpx-vp9", "-row-mt", "1"])
@@ -319,25 +508,17 @@ def run_ffmpeg_pass(pass_number, args_obj, cfg):
     fps_int = int(args_obj.fps or cfg["src_fps"])
     duration = cfg["effective_duration"]
 
-    # Always enforce Closed GOP for clean web seeking
     cmd.extend(["-flags", "+cgop"])
 
     if duration < 10.0:
-        # Micro-clips / Loops (<10s): 1-second strict GOP for instant looping
         min_gop = fps_int
         max_gop = fps_int
-
     elif duration <= 60.0:
-        # Short clips (10s–60s): 2-second max GOP for fast scrubbing
         min_gop = max(1, fps_int // 2)
         max_gop = fps_int * 2
-
     else:
-        # Minutes-long videos (60s+): 6-second max GOP (e.g., 360 frames @ 60fps)
-        # Maximizes inter-frame compression for CGI dance motion while allowing
-        # dynamic keyframe insertion on beat-synced camera cuts.
-        min_gop = max(1, fps_int)     # 1 second min (prevents keyframe spam on fast cuts)
-        max_gop = fps_int * 6         # 6 seconds max (saves bitrate for high quality)
+        min_gop = max(1, fps_int)
+        max_gop = fps_int * 6
 
     cmd.extend(["-keyint_min", str(min_gop), "-g", str(max_gop)])
 
@@ -373,7 +554,6 @@ def run_ffmpeg_pass(pass_number, args_obj, cfg):
         )
         cmd.extend(["-quality", os.environ.get("PY100MBIFY_QUALITY", DEFAULT_QUALITY)])
 
-    # Route explicit map stream nodes
     cmd.extend(["-map", video_map])
 
     if args_obj.mute or not cfg["has_audio"] or not audio_map:
@@ -400,10 +580,9 @@ def run_ffmpeg_pass(pass_number, args_obj, cfg):
 
     label = "Prototype" if args_obj.proto else f"Pass {pass_number}"
     print(f"\n>>> [{datetime.now().strftime('%H:%M:%S')}] Starting {label}...")
-    
-    # NEW: Verbose 2-pass checks (enabled via PY100MBIFY_VERBOSE_2PASS env var)
+
     verbose_2pass = os.environ.get("PY100MBIFY_VERBOSE_2PASS", "").lower() in ("1", "true", "yes")
-    
+
     if verbose_2pass and not args_obj.proto and pass_number == 2:
         log_file = f"{cfg['log_prefix']}-0.log"
         if not os.path.exists(log_file):
@@ -418,7 +597,7 @@ def run_ffmpeg_pass(pass_number, args_obj, cfg):
                 f"Pass 1 may have failed silently. 2-pass encoding FAILED."
             )
         print(f">>> [2-PASS-CHECK] Pass 1 stats file verified: {log_file} ({file_size} bytes) ✓")
-    
+
     start_t = time.time()
     try:
         subprocess.run(cmd, check=True)
@@ -439,7 +618,6 @@ def compress_video(**kwargs):
     start_timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     timestamp = int(script_start_time)
 
-    # NEW: Verbose 2-pass info message
     verbose_2pass = os.environ.get("PY100MBIFY_VERBOSE_2PASS", "").lower() in ("1", "true", "yes")
     if verbose_2pass and not args.proto:
         print(">>> [2-PASS-CHECK] Verbose 2-pass validation ENABLED via PY100MBIFY_VERBOSE_2PASS")
@@ -488,28 +666,52 @@ def compress_video(**kwargs):
             f"Output path is the same as input path: {out_path}. Please specify a different output name."
         )
 
-    # Subtitle Extraction and Shifting Engine
-    adjusted_srt = None
-    if args.hard_sub:
-        raw_srt = os.path.join(out_dir, f"raw_sub_{timestamp}.srt").replace("\\", "/")
-        adjusted_srt = os.path.join(out_dir, f"cut_sub_{timestamp}.srt").replace("\\", "/")
+    # Subtitle & Attached Font Extraction and Timing Shifting Engine
+    adjusted_sub = None
+    fonts_dir = None
+    sub_format_label = None
 
-        print(f">>> Info: Extracting primary subtitle track (0:s:0) for processing...")
+    if args.hard_sub:
+        sub_codec, font_specs = inspect_subtitle_and_fonts(args.input_file)
+        if not sub_codec:
+            raise ScriptError("Failed to extract subtitles. Does the source have a subtitle track at 0:s:0?")
+
+        if font_specs:
+            candidate_fonts_dir = os.path.join(out_dir, f"fonts_{timestamp}")
+            fonts_dir = extract_mkv_fonts(args.input_file, candidate_fonts_dir, font_specs)
+            if fonts_dir:
+                print(f">>> Info: Extracted {len(font_specs)} attached font(s) for libass rendering.")
+
+        is_ass = sub_codec in ("ass", "ssa")
+        sub_ext = "ass" if is_ass else "srt"
+        sub_codec_arg = "ass" if is_ass else "srt"
+        sub_format_label = "ASS/SSA" if is_ass else "SRT"
+
+        raw_sub = os.path.join(out_dir, f"raw_sub_{timestamp}.{sub_ext}").replace("\\", "/")
+        adjusted_sub = os.path.join(out_dir, f"cut_sub_{timestamp}.{sub_ext}").replace("\\", "/")
+
+        print(f">>> Info: Extracting primary subtitle track (0:s:0) as {sub_format_label}...")
         ext_cmd = [
             "ffmpeg", "-hide_banner", "-y", "-i", args.input_file,
-            "-map", "0:s:0", "-c:s", "srt", raw_srt
+            "-map", "0:s:0", "-c:s", sub_codec_arg, raw_sub
         ]
         subprocess.run(ext_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        if not os.path.exists(raw_srt) or os.path.getsize(raw_srt) == 0:
-            if os.path.exists(raw_srt): os.remove(raw_srt)
+        if not os.path.exists(raw_sub) or os.path.getsize(raw_sub) == 0:
+            if os.path.exists(raw_sub):
+                os.remove(raw_sub)
+            if fonts_dir:
+                shutil.rmtree(fonts_dir, ignore_errors=True)
             raise ScriptError("Failed to extract subtitles. Does the source have a text subtitle track at 0:s:0?")
 
-        print(">>> Info: Slicing and synchronizing subtitles to match segments...")
-        slice_and_shift_srt(raw_srt, adjusted_srt, segments)
+        print(f">>> Info: Slicing and synchronizing {sub_format_label} subtitles to match segments...")
+        if is_ass:
+            slice_and_shift_ass(raw_sub, adjusted_sub, segments, speed=args.speed)
+        else:
+            slice_and_shift_srt(raw_sub, adjusted_sub, segments, speed=args.speed)
 
-        if os.path.exists(raw_srt):
-            os.remove(raw_srt)
+        if os.path.exists(raw_sub):
+            os.remove(raw_sub)
 
     # Native Filter Complex Graph Construction for multi-segment slicing
     filter_complex = None
@@ -559,7 +761,8 @@ def compress_video(**kwargs):
         "filter_complex": filter_complex,
         "video_map": video_map,
         "audio_map": audio_map,
-        "adjusted_srt": adjusted_srt,
+        "adjusted_sub": adjusted_sub,
+        "fonts_dir": fonts_dir,
         "has_audio": has_audio,
         "format": output_format,
     }
@@ -582,14 +785,12 @@ def compress_video(**kwargs):
     if args.scale: overrides.append(f"Scale: {args.scale}px ({args.scaler or 'auto'})")
     if args.speed != 1.0: overrides.append(f"Speed: {args.speed}x")
     if args.mute or not has_audio: overrides.append("Audio: Muted/None")
-    if args.hard_sub: overrides.append("Hard-subs: Enabled")
+    if args.hard_sub:
+        sub_note = f"Hard-subs: Enabled ({sub_format_label}" + (", fonts attached)" if fonts_dir else ")")
+        overrides.append(sub_note)
     if args.proto: overrides.append(f"Mode: Prototype (CRF {args.proto})")
 
-    # Format display string
-    if output_format == "webm":
-        format_str = "WebM (VP9/Opus)"
-    else:
-        format_str = "MP4 (H.264/AAC)"
+    format_str = "WebM (VP9/Opus)" if output_format == "webm" else "MP4 (H.264/AAC)"
 
     header = [
         f"Py100mbify Session Started: {start_timestamp}",
@@ -615,20 +816,19 @@ def compress_video(**kwargs):
             run_ffmpeg_pass(1, args, cfg)
             run_ffmpeg_pass(2, args, cfg)
     finally:
-        # NEW: Verify 2-pass encoding completion (verbose mode)
         if verbose_2pass and not args.proto:
             log_file = f"{cfg['log_prefix']}-0.log"
             if not os.path.exists(log_file):
                 print("\n>>> [2-PASS-CHECK] ⚠️  WARNING: Pass 1 stats file was removed or not created!")
             else:
                 print(f"\n>>> [2-PASS-CHECK] ✓ 2-pass stats verified and cleaned up successfully")
-        
-        # Secure cleanup logic for all temp encoder log targets
+
+        # Secure cleanup logic for all temp encoder logs, subtitles, and extracted fonts
         cleanup_files = []
         if not args.proto:
             cleanup_files.extend([f"{log_prefix}-0.log", f"{log_prefix}-0.log.temp"])
-        if cfg.get("adjusted_srt"):
-            cleanup_files.append(cfg["adjusted_srt"])
+        if cfg.get("adjusted_sub"):
+            cleanup_files.append(cfg["adjusted_sub"])
 
         for f in cleanup_files:
             if os.path.exists(f):
@@ -637,14 +837,14 @@ def compress_video(**kwargs):
                 except OSError:
                     pass
 
+        if cfg.get("fonts_dir") and os.path.exists(cfg["fonts_dir"]):
+            shutil.rmtree(cfg["fonts_dir"], ignore_errors=True)
+
     # Post-Encoding Analysis
     if not args.print_mode and os.path.exists(out_path):
         end_timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         total_elapsed = time.time() - script_start_time
         final_size = os.path.getsize(out_path) / (1024 * 1024)
-
-        # Calculate encoding efficiency (x-speed)
-        # e.g. 1.00x is real-time, 0.5x is half real-time
         speed_ratio = effective_duration / total_elapsed if total_elapsed > 0 else 0
 
         summary = [
@@ -662,7 +862,6 @@ def compress_video(**kwargs):
         summary_text = "\n".join(summary)
         print(summary_text)
 
-        # Persistent Log: Write to a history file so you don't lose data if the terminal closes
         try:
             with open("py100mbify_history.log", "a", encoding="utf-8") as f:
                 f.write(
@@ -681,13 +880,9 @@ def sanitize_input_args(args):
     from CLI arguments to prevent silent parsing failures (especially from CSVs).
     """
     cleaned = []
-    # Regex for zero-width spaces, BOM, and unexpected control chars.
-    # Avoids stripping standard visible ASCII, newlines (\n), or valid UTF-8.
     invisible_chars = re.compile(r'[\u200b\u200c\u200d\u2060\ufeff\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
     for arg in args:
-        # Remove invisible characters entirely
         clean_arg = invisible_chars.sub('', arg)
-        # Strip standard leading/trailing whitespace (\r, \n, \t, spaces)
         clean_arg = clean_arg.strip()
         cleaned.append(clean_arg)
     return cleaned
@@ -697,7 +892,7 @@ def main():
     parser = argparse.ArgumentParser(
         prog="py100mbify",
         description="Py100mbify: A high-precision target-size video compressor (WebM VP9/Opus or MP4 H.264/AAC) for Discord and web sharing.",
-        epilog="Example: py100mbify input.mp4 --size 50 --segment 00:01:30 00:05:00 --hard-sub --format mp4",
+        epilog="Example: py100mbify input.mkv --size 50 --segment 00:01:30 00:05:00 --hard-sub --format mp4",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
@@ -780,7 +975,7 @@ def main():
     quality_group.add_argument(
         "--hard-sub",
         action="store_true",
-        help="Burn-in subtitles from the primary source track (0:s:0).",
+        help="Burn-in subtitles from the primary source track (0:s:0), preserving ASS/SSA styles and attached fonts.",
     )
     quality_group.add_argument(
         "--target-web",
