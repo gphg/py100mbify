@@ -38,6 +38,14 @@ Navigate to the root directory and install in editable mode:
 pip install -e .
 ```
 
+### Running the unit tests
+
+After the editable install, run this from the repository root. The tests use Python's built-in `unittest` and need no video files, FFmpeg or FFprobe.
+
+```bash
+python -m unittest discover -s tests -v
+```
+
 ## Usage
 
 ### Core Compression Command
