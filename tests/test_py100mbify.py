@@ -13,28 +13,27 @@ class TestPy100MbifyLogic(unittest.TestCase):
         self.assertEqual(get_time_in_seconds(None), 0.0)
 
     def test_calculate_bitrates_no_audio(self):
-        target_mib = 10
-        duration_sec = 10.0
-        audio_kbps = 0
-
-        video_bitrate, *rest = calculate_bitrates(duration_sec, target_mib, audio_kbps, False)
-        self.assertAlmostEqual(video_bitrate, 8192.0, places=1)
+        # 125 MiB over 1024 seconds is 1024 kbps before the 5% container margin.
+        total, video = calculate_bitrates(
+            size_mib=125, effective_duration=1024, audio_kbps=96, is_audio_enabled=False
+        )
+        self.assertAlmostEqual(total, 972.8)
+        self.assertAlmostEqual(video, 972.8)
 
     def test_calculate_bitrates_with_audio(self):
-        target_mib = 10
-        duration_sec = 10.0
-        audio_kbps = 96
-
-        video_bitrate, *rest = calculate_bitrates(duration_sec, target_mib, audio_kbps, True)
-        self.assertAlmostEqual(video_bitrate, 8096.0, places=1)
+        total, video = calculate_bitrates(
+            size_mib=125, effective_duration=1024, audio_kbps=96, is_audio_enabled=True
+        )
+        self.assertAlmostEqual(total, 972.8)
+        self.assertAlmostEqual(video, 876.8)
 
     def test_bitrate_too_low(self):
-        target_mib = 0.1
-        duration_sec = 100.0
-        audio_kbps = 96
-
-        video_bitrate, *rest = calculate_bitrates(duration_sec, target_mib, audio_kbps, True)
-        self.assertAlmostEqual(video_bitrate, 50.0, places=1)
+        # After audio, only 28.5184 kbps remains. Only the video rate is clamped.
+        total, video = calculate_bitrates(
+            size_mib=2, effective_duration=128, audio_kbps=96, is_audio_enabled=True
+        )
+        self.assertAlmostEqual(total, 124.5184)
+        self.assertEqual(video, 50)
 
     def test_parse_overlay_specs(self):
         self.assertEqual(
