@@ -320,6 +320,8 @@ def run_ffmpeg_pass(pass_number, args_obj, cfg):
     if args_obj.append_filters:
         v_filters.append(args_obj.append_filters)
 
+    force_web_yuv420p = cfg["format"] == "webm" and bool(args_obj.target_web)
+
     # Routing Filter Complex graphs safely alongside optional parameter expansions
     if overlay_specs:
         fc_parts = []
@@ -338,10 +340,18 @@ def run_ffmpeg_pass(pass_number, args_obj, cfg):
             fc_parts.append(f"{current}[{idx + 1}:v:0]{filter_spec}[vov{idx}]")
             current = f"[vov{idx}]"
 
+        if force_web_yuv420p:
+            fc_parts.append(f"{current}format=yuv420p[vweb]")
+            current = "[vweb]"
+
         cmd.extend(["-filter_complex", ";".join(fc_parts)])
         video_map = current
         audio_map = cfg["audio_map"]
     elif cfg.get("filter_complex"):
+        if force_web_yuv420p:
+            last_filter = v_filters[-1].split(",")[-1].strip().lower() if v_filters else ""
+            if last_filter != "format=yuv420p":
+                v_filters.append("format=yuv420p")
         fc_str = cfg["filter_complex"]
         current_video_node = "[vseg]"
         if v_filters:
@@ -351,6 +361,10 @@ def run_ffmpeg_pass(pass_number, args_obj, cfg):
         video_map = current_video_node
         audio_map = cfg["audio_map"]
     else:
+        if force_web_yuv420p:
+            last_filter = v_filters[-1].split(",")[-1].strip().lower() if v_filters else ""
+            if last_filter != "format=yuv420p":
+                v_filters.append("format=yuv420p")
         if v_filters:
             cmd.extend(["-vf", ",".join(v_filters)])
         video_map = "0:v:0"
@@ -400,7 +414,20 @@ def run_ffmpeg_pass(pass_number, args_obj, cfg):
 
     if cfg["format"] == "webm":
         if args_obj.target_web:
-            cmd.extend(["-pix_fmt", "yuv420p", "-profile:v", "0"])
+            cmd.extend(
+                [
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-profile:v",
+                    "0",
+                    "-colorspace",
+                    "bt709",
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                ]
+            )
     else:  # MP4 / H.264
         cmd.extend(["-pix_fmt", "yuv420p"])
 
@@ -850,7 +877,7 @@ def main():
     quality_group.add_argument(
         "--target-web",
         action="store_true",
-        help="Optimize for web streaming (applies to WebM: yuv420p, profile 0).",
+        help="Optimize for web streaming (applies to WebM: format=yuv420p, profile 0, bt709 colorspace).",
     )
     quality_group.add_argument(
         "--keep-metadata",
